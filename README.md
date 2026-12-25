@@ -1,45 +1,32 @@
-# Rust PostgreSQL Proxy
+# Rust Web Proxy
 
-A PostgreSQL wire-protocol transparent TCP proxy written in Rust.
+A browser-oriented HTTP/HTTPS web proxy written in Rust.
 
 ## Features
 
-- Transparent bidirectional forwarding
-- PostgreSQL startup packet inspection
-- Simple and extended query logging
-- Capacity-limited connection pool
-- Prometheus-compatible metrics
-- Graceful shutdown with Ctrl+C
+- Browser URL form
+- HTTP and HTTPS fetching
+- Redirect following
+- HTML link rewriting
+- Private network and SSRF protection
+- Response size and request timeout limits
 
 ## Run
 
 ```bash
 cargo run -- \
-  --listen 127.0.0.1:5433 \
-  --upstream 127.0.0.1:5432 \
-  --metrics 127.0.0.1:9090 \
-  --pool-size 100
+  --listen 127.0.0.1:8080
 ```
 
-Connect with:
+Open `http://127.0.0.1:8080/`.
 
-```bash
-psql -h 127.0.0.1 -p 5433 -U postgres
-```
-
-Metrics: `http://127.0.0.1:9090/metrics`
+The default destination is `https://readingsets.s3.amazonaws.com/index.html`.
 
 ## Environment variables
 
 - `PROXY_LISTEN`
-- `PROXY_UPSTREAM`
-- `PROXY_METRICS`
-- `PROXY_POOL_SIZE`
-- `PROXY_CONNECT_TIMEOUT_MS`
-- `PROXY_LOG_QUERIES`
-
-## Pool behavior
-
-The pool limits concurrent client-to-backend connections. It does not reuse backend TCP
-connections because PostgreSQL session state and authentication make transparent reuse
-unsafe. This is a connection capacity pool, not a PostgreSQL session multiplexing pool.
+- `PROXY_TIMEOUT_MS`
+- `PROXY_MAX_BYTES`
+- `PROXY_MAX_REDIRECTS`
+- `PROXY_ALLOW_PRIVATE`
+- `PROXY_DEFAULT_URL`

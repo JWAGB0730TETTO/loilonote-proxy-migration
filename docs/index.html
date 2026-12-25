@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Rust PostgreSQL Proxy</title>
+    <title>Rust Web Proxy</title>
     <style>
       :root {
         color-scheme: dark;
@@ -59,33 +59,30 @@
   </head>
   <body>
     <main>
-      <h1>Rust PostgreSQL Proxy</h1>
-      <p class="subtitle">PostgreSQL wire-protocol の透過プロキシ</p>
+      <h1>Reading Sets Web Proxy</h1>
+      <p class="subtitle">ブラウザ向けのHTTP/HTTPSプロキシ</p>
 
       <div class="grid">
         <section class="card">
-          <h2>透過転送</h2>
-          <p>クライアントと PostgreSQL の間でプロトコルメッセージを双方向に転送します。</p>
+          <h2>URLを表示</h2>
+          <p>ブラウザでURLを入力し、サーバー経由でページを取得します。</p>
         </section>
         <section class="card">
-          <h2>接続制限</h2>
-          <p>セマフォによる同時接続数の上限設定と接続タイムアウトを提供します。</p>
+          <h2>リダイレクト対応</h2>
+          <p>リダイレクトを追跡し、HTML内のリンクと画像をプロキシ経由にします。</p>
         </section>
         <section class="card">
-          <h2>可観測性</h2>
-          <p>SQLクエリログと Prometheus 形式の接続・通信量メトリクスを公開します。</p>
+          <h2>安全な取得</h2>
+          <p>ローカル・プライベートネットワーク、レスポンス上限、タイムアウトを制御します。</p>
         </section>
       </div>
 
       <h2>起動</h2>
       <pre><code>cargo run -- \
-  --listen 127.0.0.1:5433 \
-  --upstream 127.0.0.1:5432 \
-  --metrics 127.0.0.1:9090 \
-  --pool-size 100</code></pre>
+        --listen 127.0.0.1:8080</code></pre>
 
       <p>
-        <a href="https://github.com/JWAGB0730TETTO/loilonote-proxy-migration">GitHubリポジトリを見る</a>
+        <a href="https://readingsets.s3.amazonaws.com/index.html">対象ページを開く</a>
       </p>
     </main>
   </body>

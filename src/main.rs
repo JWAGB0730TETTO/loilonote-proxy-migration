@@ -1,92 +1,63 @@
 use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
-use axum::{Router, routing::get};
-use clap::Parser;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::Semaphore,
+use axum::{
+    Router,
+    extract::{Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::get,
 };
-use tracing::{error, info, warn};
+use clap::Parser;
+use regex::{Regex, RegexBuilder};
+use reqwest::Client;
+use serde::Deserialize;
+use tokio::{net, net::TcpListener};
+use tracing::{info, warn};
+use url::Url;
 
 #[derive(Debug, Parser)]
-#[command(name = "rust-postgres-proxy")]
-#[command(about = "A PostgreSQL wire-protocol transparent proxy")]
+#[command(name = "rust-web-proxy")]
+#[command(about = "A browser-oriented HTTP web proxy")]
 struct Args {
-    #[arg(long, env = "PROXY_LISTEN", default_value = "127.0.0.1:5433")]
+    #[arg(long, env = "PROXY_LISTEN", default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
 
-    #[arg(long, env = "PROXY_UPSTREAM", default_value = "127.0.0.1:5432")]
-    upstream: String,
+    #[arg(long, env = "PROXY_TIMEOUT_MS", default_value_t = 10_000)]
+    timeout_ms: u64,
 
-    #[arg(long, env = "PROXY_METRICS", default_value = "127.0.0.1:9090")]
-    metrics: SocketAddr,
+    #[arg(long, env = "PROXY_MAX_BYTES", default_value_t = 5_242_880)]
+    max_bytes: usize,
 
-    #[arg(long, env = "PROXY_POOL_SIZE", default_value_t = 100)]
-    pool_size: usize,
+    #[arg(long, env = "PROXY_MAX_REDIRECTS", default_value_t = 5)]
+    max_redirects: usize,
 
-    #[arg(long, env = "PROXY_CONNECT_TIMEOUT_MS", default_value_t = 5000)]
-    connect_timeout_ms: u64,
+    #[arg(long, env = "PROXY_ALLOW_PRIVATE", default_value_t = false)]
+    allow_private: bool,
 
-    #[arg(long, env = "PROXY_LOG_QUERIES", default_value_t = true)]
-    log_queries: bool,
-}
-
-#[derive(Default)]
-struct Metrics {
-    active_connections: AtomicU64,
-    total_connections: AtomicU64,
-    connection_errors: AtomicU64,
-    query_count: AtomicU64,
-    bytes_from_frontend: AtomicU64,
-    bytes_from_backend: AtomicU64,
-}
-
-impl Metrics {
-    fn prometheus(&self, pool_capacity: usize, pool_available: usize) -> String {
-        format!(
-            "# HELP postgres_proxy_active_connections Current upstream connections.\n\
-             # TYPE postgres_proxy_active_connections gauge\npostgres_proxy_active_connections {}\n\
-             # HELP postgres_proxy_total_connections Accepted client connections.\n\
-             # TYPE postgres_proxy_total_connections counter\npostgres_proxy_total_connections {}\n\
-             # HELP postgres_proxy_connection_errors Failed upstream connections.\n\
-             # TYPE postgres_proxy_connection_errors counter\npostgres_proxy_connection_errors {}\n\
-             # HELP postgres_proxy_queries Parsed PostgreSQL SQL queries.\n\
-             # TYPE postgres_proxy_queries counter\npostgres_proxy_queries {}\n\
-             # HELP postgres_proxy_bytes_from_frontend Bytes received from clients.\n\
-             # TYPE postgres_proxy_bytes_from_frontend counter\npostgres_proxy_bytes_from_frontend {}\n\
-             # HELP postgres_proxy_bytes_from_backend Bytes received from PostgreSQL.\n\
-             # TYPE postgres_proxy_bytes_from_backend counter\npostgres_proxy_bytes_from_backend {}\n\
-             # HELP postgres_proxy_pool_capacity Configured connection capacity.\n\
-             # TYPE postgres_proxy_pool_capacity gauge\npostgres_proxy_pool_capacity {}\n\
-             # HELP postgres_proxy_pool_available Available connection permits.\n\
-             # TYPE postgres_proxy_pool_available gauge\npostgres_proxy_pool_available {}\n",
-            self.active_connections.load(Ordering::Relaxed),
-            self.total_connections.load(Ordering::Relaxed),
-            self.connection_errors.load(Ordering::Relaxed),
-            self.query_count.load(Ordering::Relaxed),
-            self.bytes_from_frontend.load(Ordering::Relaxed),
-            self.bytes_from_backend.load(Ordering::Relaxed),
-            pool_capacity,
-            pool_available,
-        )
-    }
+    #[arg(
+        long,
+        env = "PROXY_DEFAULT_URL",
+        default_value = "https://readingsets.s3.amazonaws.com/index.html"
+    )]
+    default_url: String,
 }
 
 #[derive(Clone)]
-struct ProxyState {
-    upstream: Arc<String>,
-    pool: Arc<Semaphore>,
-    connect_timeout: Duration,
-    log_queries: bool,
-    metrics: Arc<Metrics>,
+struct AppState {
+    client: Client,
+    max_bytes: usize,
+    max_redirects: usize,
+    allow_private: bool,
+    default_url: String,
+}
+
+#[derive(Deserialize)]
+struct FetchParams {
+    url: Option<String>,
 }
 
 #[tokio::main]
@@ -94,384 +65,332 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "rust_postgres_proxy=info".into()),
+                .unwrap_or_else(|_| "rust_web_proxy=info".into()),
         )
         .init();
 
     let args = Args::parse();
-    if args.pool_size == 0 {
-        return Err("--pool-size must be greater than zero".into());
-    }
-
-    let metrics = Arc::new(Metrics::default());
-    let pool = Arc::new(Semaphore::new(args.pool_size));
-    let state = ProxyState {
-        upstream: Arc::new(args.upstream.clone()),
-        pool,
-        connect_timeout: Duration::from_millis(args.connect_timeout_ms),
-        log_queries: args.log_queries,
-        metrics: metrics.clone(),
+    let client = Client::builder()
+        .timeout(Duration::from_millis(args.timeout_ms))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("RustWebProxy/0.1")
+        .build()?;
+    let state = AppState {
+        client,
+        max_bytes: args.max_bytes,
+        max_redirects: args.max_redirects,
+        allow_private: args.allow_private,
+        default_url: args.default_url,
     };
 
-    let metrics_listener = TcpListener::bind(args.metrics).await?;
-    let metrics_state = metrics.clone();
-    let pool_capacity = args.pool_size;
-    let pool_available = state.pool.clone();
-    tokio::spawn(async move {
-        let app = Router::new().route(
-            "/metrics",
-            get(move || {
-                let metrics = metrics_state.clone();
-                let pool_available = pool_available.clone();
-                async move {
-                    (
-                        [("content-type", "text/plain; version=0.0.4")],
-                        metrics.prometheus(pool_capacity, pool_available.available_permits()),
-                    )
-                }
-            }),
-        );
-        info!(address = %args.metrics, "metrics server listening");
-        if let Err(error) = axum::serve(metrics_listener, app).await {
-            error!(%error, "metrics server failed");
-        }
-    });
+    let app = Router::new()
+        .route("/", get(index))
+        .route("/proxy", get(fetch_page))
+        .with_state(Arc::new(state));
 
     let listener = TcpListener::bind(args.listen).await?;
-    info!(
-        listen = %args.listen,
-        upstream = %args.upstream,
-        pool_size = args.pool_size,
-        "PostgreSQL proxy listening"
-    );
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("shutdown requested");
-                break;
-            }
-            accepted = listener.accept() => {
-                let (client, client_addr) = accepted?;
-                let state = state.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_client(client, client_addr, state).await {
-                        error!(%client_addr, %error, "proxy connection failed");
-                    }
-                });
-            }
-        }
-    }
-
+    info!(address = %args.listen, "web proxy listening");
+    axum::serve(listener, app).await?;
     Ok(())
 }
 
-async fn handle_client(
-    client: TcpStream,
-    client_addr: SocketAddr,
-    state: ProxyState,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let permit = state
-        .pool
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| "connection pool closed")?;
-
-    let upstream = match tokio::time::timeout(
-        state.connect_timeout,
-        TcpStream::connect(state.upstream.as_str()),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            state
-                .metrics
-                .connection_errors
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(error.into());
-        }
-        Err(_) => {
-            state
-                .metrics
-                .connection_errors
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(format!(
-                "upstream connection timed out after {:?}",
-                state.connect_timeout
-            )
-            .into());
-        }
-    };
-
-    state
-        .metrics
-        .total_connections
-        .fetch_add(1, Ordering::Relaxed);
-    state
-        .metrics
-        .active_connections
-        .fetch_add(1, Ordering::Relaxed);
-    upstream.set_nodelay(true)?;
-    client.set_nodelay(true)?;
-
-    info!(%client_addr, upstream = %state.upstream, "connection opened");
-
-    let (mut client_reader, mut client_writer) = tokio::io::split(client);
-    let (mut upstream_reader, mut upstream_writer) = tokio::io::split(upstream);
-
-    let client_to_backend = relay_frontend(
-        &mut client_reader,
-        &mut upstream_writer,
-        state.metrics.clone(),
-        state.log_queries,
-        client_addr,
-    );
-    let backend_to_client = relay_backend(
-        &mut upstream_reader,
-        &mut client_writer,
-        state.metrics.clone(),
-    );
-
-    let (frontend_result, backend_result) = tokio::join!(client_to_backend, backend_to_client);
-    if let Err(error) = frontend_result {
-        warn!(%client_addr, %error, "frontend relay ended with an error");
-    }
-    if let Err(error) = backend_result {
-        warn!(%client_addr, %error, "backend relay ended with an error");
-    }
-
-    state
-        .metrics
-        .active_connections
-        .fetch_sub(1, Ordering::Relaxed);
-    drop(permit);
-    info!(%client_addr, "connection closed");
-    Ok(())
-}
-
-async fn relay_frontend(
-    reader: &mut tokio::io::ReadHalf<TcpStream>,
-    writer: &mut tokio::io::WriteHalf<TcpStream>,
-    metrics: Arc<Metrics>,
-    log_queries: bool,
-    client_addr: SocketAddr,
-) -> Result<(), std::io::Error> {
-    let mut buffer = [0u8; 16 * 1024];
-    let mut pending = Vec::new();
-    let mut startup = true;
-
-    loop {
-        let count = reader.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        metrics
-            .bytes_from_frontend
-            .fetch_add(count as u64, Ordering::Relaxed);
-        pending.extend_from_slice(&buffer[..count]);
-        forward_frontend_packets(
-            &mut pending,
-            &mut startup,
-            writer,
-            &metrics,
-            log_queries,
-            client_addr,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-async fn forward_frontend_packets(
-    pending: &mut Vec<u8>,
-    startup: &mut bool,
-    writer: &mut tokio::io::WriteHalf<TcpStream>,
-    metrics: &Metrics,
-    log_queries: bool,
-    client_addr: SocketAddr,
-) -> Result<(), std::io::Error> {
-    if *startup {
-        if pending.len() < 4 {
-            return Ok(());
-        }
-        let length = i32::from_be_bytes(pending[0..4].try_into().unwrap()) as usize;
-        if length < 8 || length > 10 * 1024 * 1024 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid PostgreSQL startup packet length",
-            ));
-        }
-        if pending.len() < length {
-            return Ok(());
-        }
-
-        let packet = pending.drain(..length).collect::<Vec<_>>();
-        writer.write_all(&packet).await?;
-
-        if length == 8 {
-            let code = i32::from_be_bytes(packet[4..8].try_into().unwrap()) as u32;
-            if code == 80877103 {
-                return Ok(());
-            }
-        }
-
-        if let Some((user, database)) = parse_startup_packet(&packet) {
-            info!(%client_addr, user = ?user, database = ?database, "PostgreSQL startup");
-        }
-        *startup = false;
-    }
-
-    while pending.len() >= 5 {
-        let payload_length = i32::from_be_bytes(pending[1..5].try_into().unwrap()) as i64;
-        if payload_length < 4 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid PostgreSQL frontend message length",
-            ));
-        }
-        let total_length = 1usize.saturating_add(payload_length as usize);
-        if pending.len() < total_length {
-            break;
-        }
-
-        let packet = pending.drain(..total_length).collect::<Vec<_>>();
-        let message_type = packet[0];
-        if message_type == b'Q' || message_type == b'P' {
-            if let Some(query) = parse_query_packet(message_type, &packet) {
-                metrics.query_count.fetch_add(1, Ordering::Relaxed);
-                if log_queries {
-                    info!(%client_addr, query = %sanitize_query(&query), "SQL query");
-                }
-            }
-        }
-        writer.write_all(&packet).await?;
-    }
-
-    Ok(())
-}
-
-async fn relay_backend(
-    reader: &mut tokio::io::ReadHalf<TcpStream>,
-    writer: &mut tokio::io::WriteHalf<TcpStream>,
-    metrics: Arc<Metrics>,
-) -> Result<(), std::io::Error> {
-    let mut buffer = [0u8; 16 * 1024];
-    loop {
-        let count = reader.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        metrics
-            .bytes_from_backend
-            .fetch_add(count as u64, Ordering::Relaxed);
-        writer.write_all(&buffer[..count]).await?;
-    }
-    Ok(())
-}
-
-fn parse_startup_packet(packet: &[u8]) -> Option<(String, String)> {
-    if packet.len() < 8 {
-        return None;
-    }
-    let mut user = None;
-    let mut database = None;
-    let mut cursor = 8;
-    while cursor < packet.len() {
-        let key_start = cursor;
-        while cursor < packet.len() && packet[cursor] != 0 {
-            cursor += 1;
-        }
-        if cursor >= packet.len() {
-            break;
-        }
-        let key = &packet[key_start..cursor];
-        cursor += 1;
-        if cursor >= packet.len() {
-            break;
-        }
-        let value_start = cursor;
-        while cursor < packet.len() && packet[cursor] != 0 {
-            cursor += 1;
-        }
-        let value = &packet[value_start..cursor];
-        cursor += 1;
-        match key {
-            b"user" => user = String::from_utf8(value.to_vec()).ok(),
-            b"database" => database = String::from_utf8(value.to_vec()).ok(),
-            _ => {}
-        }
-    }
-    Some((
-        user.unwrap_or_else(|| "<none>".to_string()),
-        database.unwrap_or_else(|| "<none>".to_string()),
+async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
+    let encoded_default_url = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("url", &state.default_url)
+        .finish();
+    Html(format!(
+        r#"<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rust Web Proxy</title>
+  <style>
+    body {{ max-width: 800px; margin: 64px auto; padding: 0 20px; font-family: sans-serif; background: #0d1117; color: #e6edf3; }}
+    form {{ display: flex; gap: 8px; }}
+    input {{ flex: 1; padding: 12px; border: 1px solid #30363d; border-radius: 6px; background: #161b22; color: #e6edf3; }}
+    button {{ padding: 12px 18px; border: 0; border-radius: 6px; background: #238636; color: white; cursor: pointer; }}
+  </style>
+</head>
+<body>
+  <h1>Rust Web Proxy</h1>
+  <p>表示したいURLを入力してください。</p>
+  <form action="/proxy" method="get">
+    <input name="url" type="url" value="{default_url}" required>
+    <button type="submit">表示</button>
+  </form>
+  <p><a href="/proxy?{encoded_default_url}">既定URLを表示</a></p>
+</body>
+</html>"#,
+        default_url = escape_html_attribute(&state.default_url),
+        encoded_default_url = encoded_default_url,
     ))
 }
 
-fn parse_query_packet(message_type: u8, packet: &[u8]) -> Option<String> {
-    if packet.len() < 6 {
-        return None;
-    }
-    if message_type == b'Q' {
-        let payload = &packet[5..];
-        let end = payload
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(payload.len());
-        return String::from_utf8(payload[..end].to_vec()).ok();
-    }
-    let payload = &packet[5..];
-    let statement_end = payload.iter().position(|byte| *byte == 0)?;
-    let query_start = statement_end + 1;
-    let query_end = payload[query_start..]
-        .iter()
-        .position(|byte| *byte == 0)
-        .map(|offset| query_start + offset)
-        .unwrap_or(payload.len());
-    String::from_utf8(payload[query_start..query_end].to_vec()).ok()
+fn escape_html_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
-fn sanitize_query(query: &str) -> String {
-    let single_line = query.replace(['\r', '\n'], " ");
-    if single_line.len() <= 4096 {
-        single_line
-    } else {
-        single_line.chars().take(4096).collect()
+async fn fetch_page(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<FetchParams>,
+) -> Response {
+    let raw_url = match params.url {
+        Some(url) => url,
+        None => return error_response(StatusCode::BAD_REQUEST, "url parameter is required"),
+    };
+
+    let mut current = match Url::parse(&raw_url) {
+        Ok(url) => url,
+        Err(error) => {
+            return error_response(StatusCode::BAD_REQUEST, &format!("invalid URL: {error}"));
+        }
+    };
+
+    for redirect_number in 0..=state.max_redirects {
+        if let Err(error) = validate_url(&current, state.allow_private).await {
+            return error_response(StatusCode::BAD_REQUEST, &error);
+        }
+
+        let upstream = match state.client.get(current.clone()).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                warn!(url = %current, %error, "upstream request failed");
+                return error_response(StatusCode::BAD_GATEWAY, "upstream request failed");
+            }
+        };
+
+        if upstream.status().is_redirection() {
+            if redirect_number == state.max_redirects {
+                return error_response(StatusCode::BAD_GATEWAY, "too many redirects");
+            }
+            let location = match upstream.headers().get(header::LOCATION) {
+                Some(location) => location,
+                None => {
+                    return error_response(StatusCode::BAD_GATEWAY, "redirect has no Location");
+                }
+            };
+            let location = match location.to_str() {
+                Ok(location) => location,
+                Err(_) => return error_response(StatusCode::BAD_GATEWAY, "invalid redirect"),
+            };
+            current = match current.join(location) {
+                Ok(url) => url,
+                Err(_) => return error_response(StatusCode::BAD_GATEWAY, "invalid redirect URL"),
+            };
+            continue;
+        }
+
+        let status = upstream.status();
+        let content_type = upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let headers = upstream.headers().clone();
+        let bytes = match upstream.bytes().await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!(url = %current, %error, "failed to read upstream response");
+                return error_response(StatusCode::BAD_GATEWAY, "failed to read upstream response");
+            }
+        };
+        if bytes.len() > state.max_bytes {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "upstream response is too large",
+            );
+        }
+
+        let mut response_headers = HeaderMap::new();
+        for name in [
+            header::CONTENT_TYPE,
+            header::CACHE_CONTROL,
+            header::CONTENT_ENCODING,
+        ] {
+            if let Some(value) = headers.get(&name) {
+                response_headers.insert(name, value.clone());
+            }
+        }
+
+        if content_type.starts_with("text/html") {
+            let mut html = match String::from_utf8(bytes.to_vec()) {
+                Ok(html) => html,
+                Err(_) => return bytes.to_vec().into_response(),
+            };
+            html = rewrite_html(&html, &current);
+            return (
+                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                response_headers,
+                html,
+            )
+                .into_response();
+        }
+
+        return (
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            response_headers,
+            bytes.to_vec(),
+        )
+            .into_response();
     }
+
+    error_response(StatusCode::BAD_GATEWAY, "too many redirects")
+}
+
+async fn validate_url(url: &Url, allow_private: bool) -> Result<(), String> {
+    match url.scheme() {
+        "http" | "https" => {}
+        _ => return Err("only HTTP and HTTPS URLs are allowed".to_string()),
+    }
+    if url.host_str().is_none() {
+        return Err("URL host is required".to_string());
+    }
+
+    if allow_private {
+        return Ok(());
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL host is required".to_string())?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addresses = net::lookup_host((host, port))
+        .await
+        .map_err(|error| format!("could not resolve host: {error}"))?;
+    let mut resolved = false;
+    for address in addresses {
+        resolved = true;
+        if is_private_or_local(address.ip()) {
+            return Err("private, local, or link-local addresses are blocked".to_string());
+        }
+    }
+    if !resolved {
+        return Err("host resolved to no addresses".to_string());
+    }
+    Ok(())
+}
+
+fn is_private_or_local(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_loopback()
+                || address.is_link_local()
+                || address.is_multicast()
+                || address.is_unspecified()
+                || address.octets()[0] == 10
+                || address.octets()[0] == 172 && (16..=31).contains(&address.octets()[1])
+                || address.octets()[0] == 192 && address.octets()[1] == 168
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || (address.segments()[0] & 0xfe00) == 0xfc00
+                || (address.segments()[0] & 0xffc0) == 0xfe80
+                || address == Ipv6Addr::LOCALHOST
+        }
+    }
+}
+
+fn rewrite_html(html: &str, base_url: &Url) -> String {
+    let mut rewritten = html.to_string();
+    let mut attributes =
+        [
+            RegexBuilder::new(r#"(?i)\b(href|src|action)\s*=\s*(["'])([^"']*)(["'])"#)
+                .build()
+                .unwrap(),
+        ];
+
+    for attribute in attributes.iter_mut() {
+        rewritten = attribute
+            .replace_all(&rewritten, |captures: &regex::Captures<'_>| {
+                let name = &captures[1];
+                let quote = &captures[2];
+                let original = &captures[3];
+                if original.is_empty()
+                    || original.starts_with('#')
+                    || original.starts_with("mailto:")
+                    || original.starts_with("javascript:")
+                    || original.starts_with("data:")
+                {
+                    return captures[0].to_string();
+                }
+                let proxied = base_url
+                    .join(original)
+                    .ok()
+                    .map(|url| {
+                        format!(
+                            "/proxy?url={}",
+                            url::form_urlencoded::byte_serialize(url.as_str().as_bytes())
+                                .collect::<String>()
+                        )
+                    })
+                    .unwrap_or_else(|| original.to_string());
+                format!(
+                    "{name}={quote_placeholder}{proxied}{quote_placeholder}",
+                    quote_placeholder = quote
+                )
+            })
+            .to_string();
+    }
+
+    let head_close = Regex::new(r"(?i)</head>").unwrap();
+    if head_close.find(&rewritten).is_some() {
+        head_close
+            .replace(
+                &rewritten,
+                format!("<meta name=\"referrer\" content=\"no-referrer\"></head>").as_str(),
+            )
+            .to_string()
+    } else {
+        format!("<meta name=\"referrer\" content=\"no-referrer\">{rewritten}")
+    }
+}
+
+fn error_response(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )],
+        message.to_string(),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
-    fn parses_simple_query() {
-        let mut packet = vec![b'Q', 0, 0, 0, 10];
-        packet.extend_from_slice(b"select 1");
-        packet.push(0);
-        assert_eq!(
-            parse_query_packet(b'Q', &packet).as_deref(),
-            Some("select 1")
-        );
+    fn blocks_loopback_and_private_addresses() {
+        assert!(is_private_or_local(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_private_or_local(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(is_private_or_local(IpAddr::V4(Ipv4Addr::new(
+            172, 16, 0, 1
+        ))));
+        assert!(is_private_or_local(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 1
+        ))));
+        assert!(!is_private_or_local(IpAddr::V4(Ipv4Addr::new(
+            93, 184, 216, 34
+        ))));
     }
 
     #[test]
-    fn parses_extended_query() {
-        let mut packet = vec![b'P', 0, 0, 0, 24];
-        packet.push(0);
-        packet.extend_from_slice(b"select $1");
-        packet.push(0);
-        packet.extend_from_slice(&[0, 1, 0, 23]);
-        assert_eq!(
-            parse_query_packet(b'P', &packet).as_deref(),
-            Some("select $1")
-        );
-    }
-
-    #[test]
-    fn sanitizes_and_truncates_query() {
-        assert_eq!(sanitize_query("select\r\n1"), "select  1");
-        assert_eq!(sanitize_query(&"x".repeat(5000)).len(), 4096);
+    fn rewrites_html_links() {
+        let base = Url::parse("https://example.com/news/index.html").unwrap();
+        let html = r#"<head></head><body><a href="/about">About</a><img src="photo.jpg"></body>"#;
+        let rewritten = rewrite_html(html, &base);
+        assert!(rewritten.contains("/proxy?url=https%3A%2F%2Fexample.com%2Fabout"));
+        assert!(rewritten.contains("/proxy?url=https%3A%2F%2Fexample.com%2Fnews%2Fphoto.jpg"));
     }
 }
