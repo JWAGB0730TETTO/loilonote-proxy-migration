@@ -28,6 +28,13 @@ The repository includes a Dockerfile and Render Blueprint. Open the
 [Render Blueprint deployment page](https://dashboard.render.com/blueprint/new?repo=https%3A%2F%2Fgithub.com%2FJWAGB0730TETTO%2Floilonote-proxy-migration)
 and create the service. The public service URL is assigned by Render after deployment.
 
+## Publish the landing page on Ninja Homepage
+
+Upload `ninja-homepage/index.html` as `index.html` using the Ninja Homepage file manager.
+After Render creates the proxy service, replace the proxy server URL in the page with the
+exact Render URL if it differs from `https://loilonote-web-proxy.onrender.com`.
+Ninja Homepage serves the static landing page; the Rust proxy itself runs on Render.
+
 For safety, the deployed proxy only allows `readingsets.s3.amazonaws.com` by default.
 Set `PROXY_ALLOWED_HOSTS` to a comma-separated list if that site requires additional
 asset hosts. Local/private network destinations remain blocked unless explicitly
