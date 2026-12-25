@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -13,7 +14,7 @@ use axum::{
 };
 use clap::Parser;
 use regex::{Regex, RegexBuilder};
-use reqwest::Client;
+use reqwest::ClientBuilder;
 use serde::Deserialize;
 use tokio::{net, net::TcpListener};
 use tracing::{info, warn};
@@ -44,15 +45,23 @@ struct Args {
         default_value = "https://readingsets.s3.amazonaws.com/index.html"
     )]
     default_url: String,
+
+    #[arg(
+        long,
+        env = "PROXY_ALLOWED_HOSTS",
+        default_value = "readingsets.s3.amazonaws.com"
+    )]
+    allowed_hosts: String,
 }
 
 #[derive(Clone)]
 struct AppState {
-    client: Client,
     max_bytes: usize,
     max_redirects: usize,
     allow_private: bool,
     default_url: String,
+    allowed_hosts: HashSet<String>,
+    timeout: Duration,
 }
 
 #[derive(Deserialize)]
@@ -70,22 +79,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    let client = Client::builder()
-        .timeout(Duration::from_millis(args.timeout_ms))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("RustWebProxy/0.1")
-        .build()?;
     let state = AppState {
-        client,
         max_bytes: args.max_bytes,
         max_redirects: args.max_redirects,
         allow_private: args.allow_private,
         default_url: args.default_url,
+        allowed_hosts: args
+            .allowed_hosts
+            .split(',')
+            .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|host| !host.is_empty())
+            .collect(),
+        timeout: Duration::from_millis(args.timeout_ms),
     };
 
     let app = Router::new()
         .route("/", get(index))
         .route("/proxy", get(fetch_page))
+        .route("/healthz", get(|| async { "ok" }))
         .with_state(Arc::new(state));
 
     let listener = TcpListener::bind(args.listen).await?;
@@ -152,11 +163,29 @@ async fn fetch_page(
     };
 
     for redirect_number in 0..=state.max_redirects {
-        if let Err(error) = validate_url(&current, state.allow_private).await {
-            return error_response(StatusCode::BAD_REQUEST, &error);
-        }
+        let addresses = match validate_url(&current, &state).await {
+            Ok(addresses) => addresses,
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        };
+        let host = current.host_str().expect("validated URL host");
+        let client = match ClientBuilder::new()
+            .timeout(state.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("RustWebProxy/0.1")
+            .resolve_to_addrs(host, &addresses)
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(%error, "failed to create upstream client");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "proxy configuration error",
+                );
+            }
+        };
 
-        let upstream = match state.client.get(current.clone()).send().await {
+        let upstream = match client.get(current.clone()).send().await {
             Ok(response) => response,
             Err(error) => {
                 warn!(url = %current, %error, "upstream request failed");
@@ -193,18 +222,39 @@ async fn fetch_page(
             .unwrap_or("application/octet-stream")
             .to_string();
         let headers = upstream.headers().clone();
-        let bytes = match upstream.bytes().await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                warn!(url = %current, %error, "failed to read upstream response");
-                return error_response(StatusCode::BAD_GATEWAY, "failed to read upstream response");
-            }
-        };
-        if bytes.len() > state.max_bytes {
+        if headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|length| length > state.max_bytes)
+        {
             return error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "upstream response is too large",
             );
+        }
+        let mut upstream = upstream;
+        let mut bytes = Vec::new();
+        loop {
+            match upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > state.max_bytes {
+                        return error_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "upstream response is too large",
+                        );
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(url = %current, %error, "failed to read upstream response");
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "failed to read upstream response",
+                    );
+                }
+            }
         }
 
         let mut response_headers = HeaderMap::new();
@@ -219,9 +269,9 @@ async fn fetch_page(
         }
 
         if content_type.starts_with("text/html") {
-            let mut html = match String::from_utf8(bytes.to_vec()) {
+            let mut html = match String::from_utf8(bytes) {
                 Ok(html) => html,
-                Err(_) => return bytes.to_vec().into_response(),
+                Err(error) => return error.into_bytes().into_response(),
             };
             html = rewrite_html(&html, &current);
             return (
@@ -235,7 +285,7 @@ async fn fetch_page(
         return (
             StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             response_headers,
-            bytes.to_vec(),
+            bytes,
         )
             .into_response();
     }
@@ -243,7 +293,7 @@ async fn fetch_page(
     error_response(StatusCode::BAD_GATEWAY, "too many redirects")
 }
 
-async fn validate_url(url: &Url, allow_private: bool) -> Result<(), String> {
+async fn validate_url(url: &Url, state: &AppState) -> Result<Vec<SocketAddr>, String> {
     match url.scheme() {
         "http" | "https" => {}
         _ => return Err("only HTTP and HTTPS URLs are allowed".to_string()),
@@ -252,40 +302,55 @@ async fn validate_url(url: &Url, allow_private: bool) -> Result<(), String> {
         return Err("URL host is required".to_string());
     }
 
-    if allow_private {
-        return Ok(());
-    }
-
     let host = url
         .host_str()
         .ok_or_else(|| "URL host is required".to_string())?;
-    let port = url.port_or_known_default().unwrap_or(80);
+    let host_normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if !state.allowed_hosts.contains(&host_normalized) {
+        return Err("this destination host is not allowed".to_string());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "URL port is required".to_string())?;
+    if port != 80 && port != 443 {
+        return Err("only standard HTTP and HTTPS ports are allowed".to_string());
+    }
     let addresses = net::lookup_host((host, port))
         .await
         .map_err(|error| format!("could not resolve host: {error}"))?;
-    let mut resolved = false;
+    let mut resolved = Vec::new();
     for address in addresses {
-        resolved = true;
-        if is_private_or_local(address.ip()) {
+        if !state.allow_private && is_private_or_local(address.ip()) {
             return Err("private, local, or link-local addresses are blocked".to_string());
         }
+        resolved.push(address);
     }
-    if !resolved {
+    if resolved.is_empty() {
         return Err("host resolved to no addresses".to_string());
     }
-    Ok(())
+    Ok(resolved)
 }
 
 fn is_private_or_local(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {
+            let octets = address.octets();
             address.is_loopback()
                 || address.is_link_local()
                 || address.is_multicast()
                 || address.is_unspecified()
-                || address.octets()[0] == 10
-                || address.octets()[0] == 172 && (16..=31).contains(&address.octets()[1])
-                || address.octets()[0] == 192 && address.octets()[1] == 168
+                || address.is_broadcast()
+                || octets[0] == 0
+                || octets[0] == 10
+                || octets[0] == 100 && (64..=127).contains(&octets[1])
+                || octets[0] == 172 && (16..=31).contains(&octets[1])
+                || octets[0] == 192 && octets[1] == 0 && octets[2] == 0
+                || octets[0] == 192 && octets[1] == 0 && octets[2] == 2
+                || octets[0] == 192 && octets[1] == 168
+                || octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+                || octets[0] == 198 && octets[1] == 51 && octets[2] == 100
+                || octets[0] == 203 && octets[1] == 0 && octets[2] == 113
+                || octets[0] >= 240
         }
         IpAddr::V6(address) => {
             address.is_loopback()
@@ -345,7 +410,7 @@ fn rewrite_html(html: &str, base_url: &Url) -> String {
         head_close
             .replace(
                 &rewritten,
-                format!("<meta name=\"referrer\" content=\"no-referrer\"></head>").as_str(),
+                "<meta name=\"referrer\" content=\"no-referrer\"></head>",
             )
             .to_string()
     } else {
