@@ -95,6 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = Router::new()
         .route("/", get(index))
+        .route("/loilonote-preview.png", get(preview_image))
         .route("/proxy", get(fetch_page))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(Arc::new(state));
@@ -105,55 +106,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn index(State(state): State<Arc<AppState>>) -> Html<String> {
-    let encoded_default_url = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("url", &state.default_url)
-        .finish();
-    Html(format!(
-        r#"<!doctype html>
-<html lang="ja">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Rust Web Proxy</title>
-  <style>
-    body {{ max-width: 800px; margin: 64px auto; padding: 0 20px; font-family: sans-serif; background: #0d1117; color: #e6edf3; }}
-    form {{ display: flex; gap: 8px; }}
-    input {{ flex: 1; padding: 12px; border: 1px solid #30363d; border-radius: 6px; background: #161b22; color: #e6edf3; }}
-    button {{ padding: 12px 18px; border: 0; border-radius: 6px; background: #238636; color: white; cursor: pointer; }}
-  </style>
-</head>
-<body>
-  <h1>Rust Web Proxy</h1>
-  <p>表示したいURLを入力してください。</p>
-  <form action="/proxy" method="get">
-    <input name="url" type="url" value="{default_url}" required>
-    <button type="submit">表示</button>
-  </form>
-  <p><a href="/proxy?{encoded_default_url}">既定URLを表示</a></p>
-</body>
-</html>"#,
-        default_url = escape_html_attribute(&state.default_url),
-        encoded_default_url = encoded_default_url,
-    ))
+async fn index() -> Html<&'static str> {
+    Html(include_str!("../public/index.html"))
 }
 
-fn escape_html_attribute(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+async fn preview_image() -> Response {
+    (
+        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
+        include_bytes!("../public/loilonote-preview.png").as_slice(),
+    )
+        .into_response()
 }
 
 async fn fetch_page(
     State(state): State<Arc<AppState>>,
     Query(params): Query<FetchParams>,
 ) -> Response {
-    let raw_url = match params.url {
-        Some(url) => url,
-        None => return error_response(StatusCode::BAD_REQUEST, "url parameter is required"),
-    };
+    let raw_url = params.url.unwrap_or_else(|| state.default_url.clone());
 
     let mut current = match Url::parse(&raw_url) {
         Ok(url) => url,
@@ -306,7 +275,7 @@ async fn validate_url(url: &Url, state: &AppState) -> Result<Vec<SocketAddr>, St
         .host_str()
         .ok_or_else(|| "URL host is required".to_string())?;
     let host_normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    if !state.allowed_hosts.contains(&host_normalized) {
+    if !is_allowed_host(&host_normalized, &state.allowed_hosts) {
         return Err("this destination host is not allowed".to_string());
     }
     let port = url
@@ -329,6 +298,13 @@ async fn validate_url(url: &Url, state: &AppState) -> Result<Vec<SocketAddr>, St
         return Err("host resolved to no addresses".to_string());
     }
     Ok(resolved)
+}
+
+fn is_allowed_host(host: &str, allowed_hosts: &HashSet<String>) -> bool {
+    allowed_hosts.contains(host)
+        || (allowed_hosts.contains("readingsets.s3.amazonaws.com")
+            && host.starts_with("readingsets.s3.")
+            && host.ends_with(".amazonaws.com"))
 }
 
 fn is_private_or_local(address: IpAddr) -> bool {
@@ -448,6 +424,20 @@ mod tests {
         assert!(!is_private_or_local(IpAddr::V4(Ipv4Addr::new(
             93, 184, 216, 34
         ))));
+    }
+
+    #[test]
+    fn allows_only_configured_s3_bucket_regional_hosts() {
+        let allowed = HashSet::from(["readingsets.s3.amazonaws.com".to_string()]);
+        assert!(is_allowed_host(
+            "readingsets.s3.us-west-2.amazonaws.com",
+            &allowed
+        ));
+        assert!(!is_allowed_host(
+            "other-bucket.s3.us-west-2.amazonaws.com",
+            &allowed
+        ));
+        assert!(!is_allowed_host("example.com", &allowed));
     }
 
     #[test]

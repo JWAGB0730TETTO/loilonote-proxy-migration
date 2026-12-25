@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: loilonote-web-proxy
+    runtime: docker
+    plan: free
+    region: oregon
+    healthCheckPath: /healthz
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeployTrigger: commit
+    envVars:
+      - key: PROXY_LISTEN
+        value: 0.0.0.0:10000
+      - key: PROXY_DEFAULT_URL
+        value: https://readingsets.s3.amazonaws.com/index.html
+      - key: PROXY_ALLOWED_HOSTS
+        value: readingsets.s3.amazonaws.com
+      - key: PROXY_ALLOW_PRIVATE
+        value: "false"
