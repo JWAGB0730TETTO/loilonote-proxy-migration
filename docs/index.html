@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Rust PostgreSQL Proxy</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0d1117;
+        --panel: #161b22;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --border: #30363d;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+      }
+      main {
+        width: min(960px, calc(100% - 40px));
+        margin: 0 auto;
+        padding: 64px 0;
+      }
+      h1 { margin: 0 0 12px; font-size: clamp(40px, 8vw, 72px); }
+      .subtitle { color: var(--muted); font-size: 20px; }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 16px;
+        margin: 40px 0;
+      }
+      .card {
+        padding: 20px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+      }
+      .card h2 { margin-top: 0; font-size: 18px; }
+      .card p { color: var(--muted); line-height: 1.6; }
+      pre {
+        overflow-x: auto;
+        padding: 18px;
+        background: #010409;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover { text-decoration: underline; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Rust PostgreSQL Proxy</h1>
+      <p class="subtitle">PostgreSQL wire-protocol の透過プロキシ</p>
+
+      <div class="grid">
+        <section class="card">
+          <h2>透過転送</h2>
+          <p>クライアントと PostgreSQL の間でプロトコルメッセージを双方向に転送します。</p>
+        </section>
+        <section class="card">
+          <h2>接続制限</h2>
+          <p>セマフォによる同時接続数の上限設定と接続タイムアウトを提供します。</p>
+        </section>
+        <section class="card">
+          <h2>可観測性</h2>
+          <p>SQLクエリログと Prometheus 形式の接続・通信量メトリクスを公開します。</p>
+        </section>
+      </div>
+
+      <h2>起動</h2>
+      <pre><code>cargo run -- \
+  --listen 127.0.0.1:5433 \
+  --upstream 127.0.0.1:5432 \
+  --metrics 127.0.0.1:9090 \
+  --pool-size 100</code></pre>
+
+      <p>
+        <a href="https://github.com/JWAGB0730TETTO/loilonote-proxy-migration">GitHubリポジトリを見る</a>
+      </p>
+    </main>
+  </body>
+</html>
