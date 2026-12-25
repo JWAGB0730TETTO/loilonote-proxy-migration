@@ -35,6 +35,60 @@ test("rewrites same-host links through the proxy", () => {
   );
 });
 
+test("applies privacy headers to static assets", async () => {
+  const response = await worker.fetch(new Request("https://worker.example/"), {
+    ASSETS: { fetch: () => new Response("asset") },
+  });
+
+  assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
+});
+
+test("does not forward visitor-identifying headers upstream", async () => {
+  const originalFetch = globalThis.fetch;
+  let upstreamHeaders;
+  globalThis.fetch = async (_url, init) => {
+    upstreamHeaders = new Headers(init.headers);
+    return new Response("ok", { headers: { "Content-Type": "text/plain" } });
+  };
+
+  try {
+    const request = new Request(
+      "https://worker.example/proxy?url=https%3A%2F%2Freadingsets.s3.amazonaws.com%2Findex.html",
+      {
+        headers: {
+          "CF-Connecting-IP": "192.0.2.1",
+          "X-Forwarded-For": "192.0.2.1",
+          Forwarded: "for=192.0.2.1",
+          Cookie: "session=secret",
+          Referer: "https://worker.example/",
+          Authorization: "Bearer secret",
+          "User-Agent": "VisitorBrowser/1.0",
+        },
+      },
+    );
+    const response = await worker.fetch(request, {
+      ASSETS: { fetch: () => new Response("asset") },
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal(upstreamHeaders.get("user-agent"), "ReadingSetsWebProxy/1.0");
+    for (const header of [
+      "cf-connecting-ip",
+      "x-forwarded-for",
+      "forwarded",
+      "cookie",
+      "referer",
+      "authorization",
+    ]) {
+      assert.equal(upstreamHeaders.get(header), null);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("rejects non-GET proxy requests", async () => {
   const response = await worker.fetch(
     new Request("https://worker.example/proxy", { method: "POST" }),

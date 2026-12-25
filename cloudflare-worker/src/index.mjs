@@ -2,6 +2,13 @@ const DEFAULT_UPSTREAM = "https://readingsets.s3.amazonaws.com/index.html";
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 
+function privacyHeaders(headers = new Headers()) {
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Cache-Control", "no-store");
+  return headers;
+}
+
 export function isAllowedUrl(url) {
   const host = url.hostname.toLowerCase();
   return (
@@ -138,10 +145,7 @@ async function proxyRequest(request) {
     return new Response("Upstream response is too large", { status: 413 });
   }
 
-  const headers = new Headers({
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-  });
+  const headers = privacyHeaders();
   const contentType = response.headers.get("Content-Type");
   if (contentType) headers.set("Content-Type", contentType);
   const responseBody = response.status === 204 || response.status === 304 ? null : body;
@@ -160,7 +164,9 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/healthz") {
-      return new Response("ok", { headers: { "Content-Type": "text/plain" } });
+      return new Response("ok", {
+        headers: privacyHeaders(new Headers({ "Content-Type": "text/plain" })),
+      });
     }
 
     if (url.pathname === "/proxy") {
@@ -173,6 +179,11 @@ export default {
       return proxyRequest(request);
     }
 
-    return env.ASSETS.fetch(request);
+    const response = await env.ASSETS.fetch(request);
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: privacyHeaders(new Headers(response.headers)),
+    });
   },
 };
