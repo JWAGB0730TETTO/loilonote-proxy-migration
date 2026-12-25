@@ -4,109 +4,81 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="referrer" content="no-referrer">
-    <title>Reading Sets Web Proxy</title>
+    <title>Reading Sets</title>
     <style>
-      :root {
-        color-scheme: dark;
-        --bg: #0d1117;
-        --panel: #161b22;
-        --text: #e6edf3;
-        --muted: #8b949e;
-        --accent: #58a6ff;
-        --border: #30363d;
-      }
       * { box-sizing: border-box; }
-      body {
+      html, body {
+        width: 100%;
+        height: 100%;
         margin: 0;
-        min-height: 100vh;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        background: var(--bg);
-        color: var(--text);
+        overflow: hidden;
+        background: #0e1a31;
+        font-family: sans-serif;
       }
       main {
-        width: min(720px, calc(100% - 36px));
-        margin: 0 auto;
-        padding: 64px 0;
-      }
-      h1 { margin: 0 0 10px; font-size: clamp(34px, 7vw, 54px); }
-      p { color: var(--muted); line-height: 1.6; }
-      form {
+        position: relative;
         display: grid;
-        gap: 16px;
-        margin-top: 32px;
-        padding: 24px;
-        background: var(--panel);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-      }
-      label { display: grid; gap: 8px; font-weight: 600; }
-      input {
         width: 100%;
-        padding: 12px;
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        background: var(--bg);
-        color: var(--text);
-        font: inherit;
+        height: 100%;
+        place-items: center;
       }
-      button {
-        padding: 12px 18px;
-        border: 0;
-        border-radius: 6px;
-        background: #238636;
+      img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
+      .redirect {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        padding: 10px 14px;
+        border: 1px solid rgb(255 255 255 / 25%);
+        border-radius: 8px;
+        background: rgb(13 17 23 / 88%);
         color: white;
-        font: inherit;
-        font-weight: 700;
-        cursor: pointer;
+        font-size: 14px;
       }
-      button:hover { background: #2ea043; }
-      .note { margin-top: 20px; font-size: 14px; }
+      .redirect a { color: #79c0ff; }
     </style>
   </head>
   <body>
     <main>
-      <h1>Reading Sets</h1>
-      <p>URLをRust製Webプロキシ経由で開きます。</p>
-
-      <form id="proxy-form">
-        <label>
-          表示するURL
-          <input
-            id="destination"
-            type="url"
-            value="https://readingsets.s3.amazonaws.com/index.html"
-            required
-          >
-        </label>
-        <label>
-          プロキシサーバーURL
-          <input
-            id="proxy-origin"
-            type="url"
-            value="https://loilonote-web-proxy.onrender.com"
-            required
-          >
-        </label>
-        <button type="submit">ページを開く</button>
-      </form>
-
-      <p class="note">
-        プロキシサーバーURLはRenderでサービス作成後に割り当てられたURLに合わせてください。
-        公開ページは忍者ホームページ、RustプロキシはRenderで動作します。
-      </p>
+      <img
+        src="loilonote-preview.png"
+        alt="個人情報を伏せたノート一覧画面のプレビュー"
+      >
+      <div class="redirect" role="status" aria-live="polite">
+        <span id="countdown">10</span>秒後にプロキシへ移動します。
+        <a id="continue" href="#">今すぐ移動</a>
+      </div>
     </main>
     <script>
-      document.getElementById("proxy-form").addEventListener("submit", (event) => {
-        event.preventDefault();
-        const origin = new URL(document.getElementById("proxy-origin").value);
-        if (origin.protocol !== "https:" && origin.protocol !== "http:") {
-          return;
-        }
-        const destination = document.getElementById("destination").value;
-        const proxyUrl = new URL("/proxy", origin);
-        proxyUrl.searchParams.set("url", destination);
-        window.location.assign(proxyUrl);
-      });
+      const destination = "https://readingsets.s3.amazonaws.com/index.html";
+      const proxyOrigin = "https://loilonote-web-proxy.onrender.com";
+      const proxyUrl = new URL("/proxy", proxyOrigin);
+      proxyUrl.searchParams.set("url", destination);
+
+      const countdown = document.getElementById("countdown");
+      document.getElementById("continue").href = proxyUrl.toString();
+      const startRedirectTimer = () => {
+        let secondsLeft = 10;
+        const timer = window.setInterval(() => {
+          secondsLeft -= 1;
+          countdown.textContent = String(secondsLeft);
+          if (secondsLeft <= 0) {
+            window.clearInterval(timer);
+            window.location.replace(proxyUrl.toString());
+          }
+        }, 1000);
+      };
+      const preview = document.querySelector("img");
+      if (preview.complete) {
+        startRedirectTimer();
+      } else {
+        preview.addEventListener("load", startRedirectTimer, { once: true });
+        preview.addEventListener("error", startRedirectTimer, { once: true });
+      }
     </script>
   </body>
 </html>

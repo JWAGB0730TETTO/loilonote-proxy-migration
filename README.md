@@ -30,10 +30,11 @@ and create the service. The public service URL is assigned by Render after deplo
 
 ## Publish the landing page on Ninja Homepage
 
-Upload `ninja-homepage/index.html` as `index.html` using the Ninja Homepage file manager.
-After Render creates the proxy service, replace the proxy server URL in the page with the
-exact Render URL if it differs from `https://loilonote-web-proxy.onrender.com`.
-Ninja Homepage serves the static landing page; the Rust proxy itself runs on Render.
+Upload both files in `ninja-homepage/` to the same directory using the Ninja Homepage
+file manager. A privacy-redacted screenshot is shown for 10 seconds, then the page
+redirects to the proxy target. After Render creates the proxy service, replace the proxy
+hostname in `index.html` if it differs from `https://loilonote-web-proxy.onrender.com`.
+Ninja Homepage serves these static files; the Rust proxy itself runs on Render.
 
 For safety, the deployed proxy only allows `readingsets.s3.amazonaws.com` by default.
 Set `PROXY_ALLOWED_HOSTS` to a comma-separated list if that site requires additional
