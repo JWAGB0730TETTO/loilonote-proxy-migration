@@ -1,5 +1,5 @@
 {
-  "name": "loilonote-proxy-migration",
+  "name": "jwagb-tetto-site-web-proxy",
   "main": "cloudflare-worker/src/index.mjs",
   "compatibility_date": "2025-09-01",
   "assets": {

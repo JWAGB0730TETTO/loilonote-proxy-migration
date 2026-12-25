@@ -6,16 +6,16 @@ from the same origin. The standalone Rust HTTP proxy remains available for local
 ## Deploy on Cloudflare Workers
 
 The `public/` directory contains the landing page and preview image. From the
-repository root:
+repository's GitHub settings, add:
 
-```bash
-npx wrangler login
-npx wrangler deploy
-```
+- Actions secret `CLOUDFLARE_API_TOKEN` with only **Account Settings: Read** and
+  **Workers Scripts: Edit** permissions.
+- Actions variable `CLOUDFLARE_ACCOUNT_ID` with the Cloudflare account ID.
 
-Wrangler prints the assigned `*.workers.dev` URL after deployment. Cloudflare account
-authentication and deployment confirmation are required. The Free plan has usage
-limits; see Cloudflare's current plan terms.
+Then open **Actions → Deploy Cloudflare Worker → Run workflow**. The Worker is named
+`jwagb-tetto-site-web-proxy`; its `workers.dev` URL will also include the account's
+Workers subdomain. The Cloudflare Free plan has usage limits; see Cloudflare's current
+plan terms. Never paste the API token into chat or commit it.
 
 The Worker only fetches HTTPS pages for the `readingsets` S3 bucket and its regional
 hostnames, follows at most five redirects, limits responses to 5 MiB, and rewrites
