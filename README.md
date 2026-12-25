@@ -8,8 +8,11 @@ image for 10 seconds, then opens the configured destination through the proxy.
 The repository includes a Dockerfile and Render Blueprint configured for the free web
 service plan. Open the
 [Render Blueprint deployment page](https://dashboard.render.com/blueprint/new?repo=https%3A%2F%2Fgithub.com%2FJWAGB0730TETTO%2Floilonote-proxy-migration)
-and create the service. Render account authorization and deployment confirmation are
-required; Render provides the public URL after creation.
+and create the service. Render account authorization and deployment confirmation are required. The configured
+service name is `jwagb-tetto-site-web-proxy`, so its expected URL is
+`https://jwagb-tetto-site-web-proxy.onrender.com/` if that Render subdomain is available.
+The landing page uses its current origin automatically; no URL edit is needed after
+deployment.
 
 The default upstream is `https://readingsets.s3.amazonaws.com/index.html`. For safety,
 proxy requests are limited to that S3 bucket and its regional hostnames, use HTTPS, and

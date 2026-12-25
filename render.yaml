@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: loilonote-web-proxy
+    name: jwagb-tetto-site-web-proxy
     runtime: docker
     plan: free
     region: oregon
