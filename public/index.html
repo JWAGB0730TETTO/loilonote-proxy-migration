@@ -46,7 +46,7 @@
     <main>
       <img
         src="loilonote-preview.png"
-        alt="個人情報を伏せたノート一覧画面のプレビュー"
+        alt="ログイン画面のプレビュー画像"
       >
       <div class="redirect" role="status" aria-live="polite">
         <span id="countdown">10</span>秒後にプロキシへ移動します。
@@ -55,7 +55,7 @@
     </main>
     <script>
       const destination = "https://readingsets.s3.amazonaws.com/index.html";
-      const proxyOrigin = "https://loilonote-web-proxy.onrender.com";
+      const proxyOrigin = window.location.origin;
       const proxyUrl = new URL("/proxy", proxyOrigin);
       proxyUrl.searchParams.set("url", destination);
 
